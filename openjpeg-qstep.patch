@@ -1,0 +1,154 @@
+diff --git a/src/lib/openjp2/dwt.c b/src/lib/openjp2/dwt.c
+index 11aae47..4673d8c 100644
+--- a/src/lib/openjp2/dwt.c
++++ b/src/lib/openjp2/dwt.c
+@@ -2173,7 +2173,8 @@ OPJ_FLOAT64 opj_dwt_getnorm_real(OPJ_UINT32 level, OPJ_UINT32 orient)
+     return opj_dwt_norms_real[orient][level];
+ }
+ 
+-void opj_dwt_calc_explicit_stepsizes(opj_tccp_t * tccp, OPJ_UINT32 prec)
++void opj_dwt_calc_explicit_stepsizes_scaled(opj_tccp_t * tccp, OPJ_UINT32 prec,
++        OPJ_FLOAT64 scale)
+ {
+     OPJ_UINT32 numbands, bandno;
+     numbands = 3 * tccp->numresolutions - 2;
+@@ -2190,13 +2191,18 @@ void opj_dwt_calc_explicit_stepsizes(opj_tccp_t * tccp, OPJ_UINT32 prec)
+             stepsize = 1.0;
+         } else {
+             OPJ_FLOAT64 norm = opj_dwt_getnorm_real(level, orient);
+-            stepsize = (1 << (gain)) / norm;
++            stepsize = ((1 << (gain)) / norm) * scale;
+         }
+         opj_dwt_encode_stepsize((OPJ_INT32) floor(stepsize * 8192.0),
+                                 (OPJ_INT32)(prec + gain), &tccp->stepsizes[bandno]);
+     }
+ }
+ 
++void opj_dwt_calc_explicit_stepsizes(opj_tccp_t * tccp, OPJ_UINT32 prec)
++{
++    opj_dwt_calc_explicit_stepsizes_scaled(tccp, prec, 1.0);
++}
++
+ /* <summary>                             */
+ /* Determine maximum computed resolution level for inverse wavelet transform */
+ /* </summary>                            */
+diff --git a/src/lib/openjp2/dwt.h b/src/lib/openjp2/dwt.h
+index 215061e..8e89f41 100644
+--- a/src/lib/openjp2/dwt.h
++++ b/src/lib/openjp2/dwt.h
+@@ -112,6 +112,17 @@ Explicit calculation of the Quantization Stepsizes
+ @param prec Precint analyzed
+ */
+ void opj_dwt_calc_explicit_stepsizes(opj_tccp_t * tccp, OPJ_UINT32 prec);
++/**
++Explicit calculation of the Quantization Stepsizes with every irreversible
++step size multiplied by a scale factor (the QSTEP encoder extra option:
++scale = qstep * 2^prec makes qstep the Kakadu-style base quantization step,
++1.0 reproduces the default table)
++@param tccp Tile-component coding parameters
++@param prec Precision of the component
++@param scale Multiplier applied to every quantized step size
++*/
++void opj_dwt_calc_explicit_stepsizes_scaled(opj_tccp_t * tccp, OPJ_UINT32 prec,
++        OPJ_FLOAT64 scale);
+ /* ----------------------------------------------------------------------- */
+ /*@}*/
+ 
+diff --git a/src/lib/openjp2/j2k.c b/src/lib/openjp2/j2k.c
+index a2014c8..6576233 100644
+--- a/src/lib/openjp2/j2k.c
++++ b/src/lib/openjp2/j2k.c
+@@ -7751,6 +7751,15 @@ OPJ_BOOL opj_j2k_setup_encoder(opj_j2k_t *p_j2k,
+     }
+ 
+     p_j2k->m_specific_param.m_encoder.m_nb_comps = image->numcomps;
++    {
++        /* QSTEP patch: capture per-component precision for the extra
++         * option, which can run before start_compress. */
++        OPJ_UINT32 qi;
++        for (qi = 0; qi < image->numcomps && qi < 16; qi++) {
++            p_j2k->m_specific_param.m_encoder.m_comp_precisions[qi] =
++                image->comps[qi].prec;
++        }
++    }
+ 
+     /* keep a link to cp so that we can destroy it later in j2k_destroy_compress */
+     cp = &(p_j2k->m_cp);
+@@ -12629,6 +12638,45 @@ OPJ_BOOL opj_j2k_encoder_set_extra_options(
+                     tccp->numgbits = (OPJ_UINT32)numgbits;
+                 }
+             }
++        } else if (strncmp(*p_option_iter, "QSTEP=", strlen("QSTEP=")) == 0) {
++            /* Base quantization step for the irreversible path, in the
++             * Kakadu Qstep sense: the default stepsize table corresponds
++             * to QSTEP = 2^-prec, and any other value scales every band's
++             * step by qstep * 2^prec. */
++            OPJ_UINT32 tileno;
++            opj_cp_t *cp = &(p_j2k->m_cp);
++            OPJ_UINT32 nb_comps = p_j2k->m_specific_param.m_encoder.m_nb_comps;
++            double qstep = atof(*p_option_iter + strlen("QSTEP="));
++
++            if (!(qstep > 0.0) || qstep > 2.0) {
++                opj_event_msg(p_manager, EVT_ERROR,
++                              "Invalid value for option: %s. Should be in (0,2]\n",
++                              *p_option_iter);
++                return OPJ_FALSE;
++            }
++            if (nb_comps == 0 || nb_comps > 16) {
++                opj_event_msg(p_manager, EVT_ERROR,
++                              "QSTEP requires a configured encoder with at "
++                              "most 16 components.\n");
++                return OPJ_FALSE;
++            }
++            for (tileno = 0; tileno < cp->tw * cp->th; tileno++) {
++                OPJ_UINT32 i;
++                opj_tcp_t *tcp = &cp->tcps[tileno];
++                for (i = 0; i < nb_comps; i++) {
++                    opj_tccp_t *tccp = &tcp->tccps[i];
++                    OPJ_UINT32 prec =
++                        p_j2k->m_specific_param.m_encoder.m_comp_precisions[i];
++                    if (tccp->qmfbid != 0) {
++                        opj_event_msg(p_manager, EVT_ERROR,
++                                      "QSTEP applies to the irreversible 9/7 "
++                                      "transform only.\n");
++                        return OPJ_FALSE;
++                    }
++                    opj_dwt_calc_explicit_stepsizes_scaled(
++                        tccp, prec, qstep * pow(2.0, (double)prec));
++                }
++            }
+         } else {
+             opj_event_msg(p_manager, EVT_ERROR,
+                           "Invalid option: %s.\n", *p_option_iter);
+diff --git a/src/lib/openjp2/j2k.h b/src/lib/openjp2/j2k.h
+index bcf70a4..0c5060b 100644
+--- a/src/lib/openjp2/j2k.h
++++ b/src/lib/openjp2/j2k.h
+@@ -592,6 +592,12 @@ typedef struct opj_j2k_enc {
+     /** Number of components */
+     OPJ_UINT32 m_nb_comps;
+ 
++    /** Component precisions captured at setup time for the QSTEP extra
++     * option (local dcp-tool patch), which runs before start_compress
++     * populates m_private_image. Components beyond the array refuse
++     * QSTEP rather than guessing. */
++    OPJ_UINT32 m_comp_precisions[16];
++
+ } opj_j2k_enc_t;
+ 
+ 
+diff --git a/src/lib/openjp2/openjpeg.h b/src/lib/openjp2/openjpeg.h
+index 59abd32..29b4db2 100644
+--- a/src/lib/openjp2/openjpeg.h
++++ b/src/lib/openjp2/openjpeg.h
+@@ -1625,6 +1625,10 @@ OPJ_API OPJ_BOOL OPJ_CALLCONV opj_setup_encoder(opj_codec_t *p_codec,
+  * <li>GUARD_BITS=value. Number of guard bits in [0,7] range. Default value is 2.
+  *     1 may be used sometimes (like in SMPTE DCP Bv2.1 Application Profile for 2K images).
+  *     Since 2.5.0</li>
++ * <li>QSTEP=value. Base quantization step for the irreversible 9/7 path,
++ *     in (0,2], in the same sense as Kakadu's Qstep: the default stepsize
++ *     table corresponds to 2^-prec, and any other value scales every
++ *     band's step by value * 2^prec. Local dcp-tool patch, not upstream.</li>
+  * </ul>
+  *
+  * @param p_codec       Compressor handle
