@@ -69,7 +69,7 @@ def main():
 
     opj = unpack('openjpeg-2.5.4', base, args.archives)
     tiff = unpack('tiff-4.7.2', base, args.archives)
-    subprocess.run(['git', 'apply', '--whitespace=nowarn', ROOT / 'openjpeg-qstep.patch'],
+    subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '--whitespace=nowarn', ROOT / 'openjpeg-qstep.patch'],
                    cwd=opj, check=True, env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(base)))
     # Pin all five patched files too. This also catches git apply silently
     # skipping paths in a subdirectory of an enclosing working tree.
