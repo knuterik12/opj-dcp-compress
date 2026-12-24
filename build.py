@@ -88,6 +88,9 @@ def main():
     disabled = ['tiff-tools', 'tiff-tests', 'tiff-contrib', 'tiff-docs', 'tiff-deprecated',
                 'tiff-cxx', 'tiff-framework', 'tiff-opengl', 'zlib', 'libdeflate', 'jpeg', 'old-jpeg', 'jbig', 'lerc',
                 'lzma', 'webp', 'zstd', 'pixarlog', 'jpeg12']
+    # Keep compiler-local paths out of LibTIFF's __FILE__ diagnostic strings.
+    directory_code = tiff / 'libtiff/tif_dir.c'
+    directory_code.write_bytes(b'#line 1 "tif_dir.c"\n' + directory_code.read_bytes())
     build(tiff, 'tiff', ['-D' + name + '=OFF' for name in disabled])
     build(ROOT, 'program', ['-DDEPS=' + prefix.as_posix()])
     tool = prefix / 'bin' / ('opj-dcp-compress.exe' if WINDOWS else 'opj-dcp-compress')
